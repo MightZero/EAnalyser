@@ -1,1 +1,1 @@
-g++ main.cpp IO.cpp -o main.exe
+g++ main.cpp -o main.exe
