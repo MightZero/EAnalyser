@@ -1,235 +1,214 @@
 #pragma once
+
+#include "database.hpp"
+#include "tokenizer.hpp"
+
 #include <algorithm>
-#include <cctype>
-#include <cmath>
+#include <array>
 #include <cstdint>
-#include <numeric>
+#include <map>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "tokenizer.hpp"
+// 停用词集合。main 从 data/.ignore 读出来后构造，传给 TUI，再由 TUI 传给 predict。
+using StopWords = std::unordered_set<std::string>;
 
-struct Token
+namespace stat_detail
 {
-    std::string word;
-    std::uint32_t id = 0;
-    std::uint32_t totalCount = 0;
-    std::uint32_t fileCount = 0;
-    std::vector<std::uint32_t> pTopKID;
-    std::vector<std::uint32_t> pTopKP;
-    std::vector<std::uint32_t> rTopKID;
-    std::vector<std::uint32_t> rTopKP;
-};
-
-constexpr std::uint32_t INVALID_ID = 0xFFFFFFFFu;
-
-namespace STATISTIC
-{
-    struct Candidate
+    inline std::vector<std::string> split_sentences(const std::string& text)
     {
-        std::uint32_t id = 0;
-        double score = 0.0;
-    };
-
-    namespace detail
-    {
-        inline std::vector<std::string> splitSentences(const std::string& text)
+        std::vector<std::string> sentences;
+        std::string current;
+        for (char c : text)
         {
-            std::vector<std::string> out;
-            std::string cur;
-            for (char c : text)
+            if (c == '.' || c == '!' || c == '?' || c == '\n' || c == '\r')
             {
-                if (c == '.' || c == '!' || c == '?' || c == '\n' || c == '\r')
-                {
-                    if (!cur.empty()) out.push_back(cur);
-                    cur.clear();
-                }
-                else
-                {
-                    cur += c;
-                }
+                if (!current.empty()) sentences.push_back(current);
+                current.clear();
             }
-            if (!cur.empty()) out.push_back(cur);
-            return out;
-        }
-
-        inline std::string lastSentence(const std::string& text)
-        {
-            const std::size_t p = text.find_last_of(".!?\n");
-            return (p == std::string::npos) ? text : text.substr(p + 1);
-        }
-
-        inline void fillTopK(const std::unordered_map<std::uint32_t, std::uint32_t>& counter,
-            std::vector<std::uint32_t>& ids,
-            std::vector<std::uint32_t>& ps,
-            std::uint32_t K)
-        {
-            std::vector<std::pair<std::uint32_t, std::uint32_t>> items(counter.begin(), counter.end());
-            std::sort(items.begin(), items.end(),
-                [](const auto& a, const auto& b)
-                {
-                    if (a.second != b.second) return a.second > b.second;
-                    return a.first < b.first;
-                });
-
-            ids.assign(K, INVALID_ID);
-            ps.assign(K, 0);
-            for (std::uint32_t i = 0; i < K && i < items.size(); ++i)
+            else
             {
-                ids[i] = items[i].first;
-                ps[i] = items[i].second;
+                current += c;
             }
         }
+        if (!current.empty()) sentences.push_back(current);
+        return sentences;
     }
 
-
-    // 建库
-    inline std::vector<Token> build(const std::vector<std::string>& docs,
-        std::uint32_t M,
-        std::uint32_t K)
+    inline std::vector<Token> build_tokens(const std::vector<std::string>& texts,
+                                           const Settings& settings)
     {
-        std::vector<Token> vocab;
+        struct Stats
+        {
+            std::uint32_t total = 0;
+            std::uint32_t files = 0;
+        };
+
+        std::map<std::string, Stats> words;
+
+        for (const auto& text : texts)
+        {
+            std::unordered_set<std::string> seen;
+            for (const auto& sentence : split_sentences(text))
+            {
+                for (const auto& word : tokenize(sentence))
+                {
+                    auto& stats = words[word];
+                    ++stats.total;
+                    if (seen.insert(word).second) ++stats.files;
+                }
+            }
+        }
+
+        std::vector<Token> tokens;
+        tokens.reserve(words.size());
+
         std::unordered_map<std::string, std::uint32_t> index;
+        index.reserve(words.size() * 2);
 
-        
-        for (const std::string& doc : docs)
+        std::uint32_t id = 0;
+        for (const auto& [word, stats] : words)
         {
-            std::unordered_set<std::uint32_t> seen;
-            for (const std::string& sentence : detail::splitSentences(doc))
-            {
-                for (const std::string& w : tokenize(sentence))
-                {
-                    auto it = index.find(w);
-                    std::uint32_t id;
-                    if (it == index.end())
-                    {
-                        id = static_cast<std::uint32_t>(vocab.size());
-                        Token t;
-                        t.word = w;
-                        t.id = id;
-                        vocab.push_back(std::move(t));
-                        index.emplace(w, id);
-                    }
-                    else
-                    {
-                        id = it->second;
-                    }
-
-                    ++vocab[id].totalCount;
-                    if (seen.insert(id).second) ++vocab[id].fileCount;
-                }
-            }
+            index.emplace(word, id);
+            tokens.push_back(Token{id, word, stats.total, stats.files});
+            ++id;
         }
 
-        const std::size_t n = vocab.size();
-        if (n == 0) return vocab;
+        if (settings.radius == 0 || settings.topK == 0) return tokens;
 
-        
-        std::vector<std::uint32_t> order(n);
-        std::iota(order.begin(), order.end(), 0u);
-        std::sort(order.begin(), order.end(),
-            [&](std::uint32_t a, std::uint32_t b) { return vocab[a].word < vocab[b].word; });
 
-        std::vector<Token> sorted;
-        sorted.reserve(n);
-        std::vector<std::uint32_t> newId(n);
-        for (std::size_t k = 0; k < n; ++k)
+        std::vector<std::array<std::unordered_map<std::uint32_t, std::uint32_t>, 2>> counts(tokens.size());
+
+        for (const auto& text : texts)
         {
-            newId[order[k]] = static_cast<std::uint32_t>(k);
-            Token t = std::move(vocab[order[k]]);
-            t.id = static_cast<std::uint32_t>(k);
-            sorted.push_back(std::move(t));
-        }
-        vocab.swap(sorted);
-
-        index.clear();
-        for (const Token& t : vocab) index.emplace(t.word, t.id);
-
-        
-        std::vector<std::unordered_map<std::uint32_t, std::uint32_t>> fwd(n), bwd(n);
-        for (const std::string& doc : docs)
-        {
-            for (const std::string& sentence : detail::splitSentences(doc))
+            for (const auto& sentence : split_sentences(text))
             {
-                std::vector<std::uint32_t> s;
-                for (const std::string& w : tokenize(sentence)) s.push_back(index.at(w));
+                std::vector<std::uint32_t> ids;
+                ids.reserve(sentence.size() / 5);      // 英文平均 5 字节一个词，纯预估
+                for (const auto& word : tokenize(sentence)) ids.push_back(index.at(word));
 
-                for (std::uint32_t i = 0; i < s.size(); ++i)
+                for (std::size_t i = 0; i < ids.size(); ++i)
                 {
-                    for (std::uint32_t step = 1; step <= M; ++step)
+                    const auto span = std::min<std::size_t>(settings.radius, ids.size() - 1 - i);
+                    for (std::size_t distance = 1; distance <= span; ++distance)
                     {
-                        if (i + step < s.size()) ++fwd[s[i]][s[i + step]];
-                        if (i >= step) ++bwd[s[i]][s[i - step]];
+                        ++counts[ids[i]][Following][ids[i + distance]];
+                        ++counts[ids[i + distance]][Preceding][ids[i]];
                     }
                 }
             }
         }
 
-        for (std::size_t i = 0; i < n; ++i)
+        for (auto& token : tokens)
         {
-            detail::fillTopK(fwd[i], vocab[i].pTopKID, vocab[i].pTopKP, K);
-            detail::fillTopK(bwd[i], vocab[i].rTopKID, vocab[i].rTopKP, K);
+            for (const auto direction : {Following, Preceding})
+            {
+                auto& counter = counts[token.id][direction];
+                auto& list = token.neighbors[direction];
+
+                list.reserve(counter.size());
+                for (const auto& [neighbor, count] : counter) list.push_back({neighbor, count});
+
+                const auto size = std::min<std::size_t>(settings.topK, list.size());
+                std::partial_sort(list.begin(), list.begin() + size, list.end(),
+                                  [](const Neighbor& a, const Neighbor& b) {
+                                      return a.count == b.count ? a.id < b.id : a.count > b.count;
+                                  });
+                list.resize(size);
+            }
         }
 
-        return vocab;
+        return tokens;
+    }
+}
+
+
+inline Database build_database(const std::vector<std::string>& texts, Settings settings,
+                               const StopWords& stopWords)
+{
+    (void)stopWords;
+    return Database(settings, stat_detail::build_tokens(texts, settings));
+}
+
+
+inline std::vector<std::uint32_t> predict(std::string_view input, const Database& database,
+                                          const StopWords& stopWords, double decay = 0.5)
+{
+    const auto settings = database.settings();
+    if (settings.topK == 0) return {};
+
+    auto words = tokenize(input);
+
+    std::string prefix;
+    if (!input.empty() && is_token_letter(input.back()))
+    {
+        prefix = std::move(words.back());
+        words.pop_back();
     }
 
-    
-    // 预测
-    inline std::vector<Candidate> predict(
-        const std::string& input,
-        const std::vector<Token>& vocab,
-        const std::unordered_map<std::string, std::uint32_t>& index,
-        std::uint32_t M,
-        std::uint32_t K,
-        double decay = 0.5)
+    std::unordered_map<std::uint32_t, double> scores;
+    double weight = 1.0;
+    std::uint32_t used = 0;
+
+    for (auto word = words.rbegin(); word != words.rend() && used < settings.radius; ++word)
     {
-        std::vector<Candidate> result;
-        if (K == 0) return result;
+        const Token* token = database.find(*word);
+        if (!token) continue;
 
-        std::vector<std::string> words = tokenize(detail::lastSentence(input));
-        if (!input.empty() && !std::isspace(static_cast<unsigned char>(input.back())) && !words.empty())
-        {
-            words.pop_back();
-        }
-        if (words.empty())
-        {
-            return result;
-        }
+        const double total = token->totalCount ? static_cast<double>(token->totalCount) : 1.0;
 
-        std::unordered_map<std::uint32_t, double> score;
-        const std::size_t take = std::min<std::size_t>(M, words.size());
+        for (const auto& neighbor : token->neighbors[Following])
+            scores[neighbor.id] += weight * neighbor.count / total;
 
-        for (std::size_t k = 0; k < take; ++k)
-        {
-            const std::string& w = words[words.size() - 1 - k];
-            auto it = index.find(w);
-            if (it == index.end()) continue;
-            const Token& t = vocab[it->second];
-            if (t.totalCount == 0) continue;
+        ++used;
+        weight *= decay;
+    }
 
-            const double weight = std::pow(decay, static_cast<double>(k));
-            for (std::size_t c = 0; c < t.pTopKID.size(); ++c)
-            {
-                if (t.pTopKID[c] == INVALID_ID) break;
-                score[t.pTopKID[c]] += weight * static_cast<double>(t.pTopKP[c]) / t.totalCount;
-            }
-        }
+    std::vector<std::uint32_t> ranked;
+    ranked.reserve(scores.size());
+    for (const auto& score : scores) ranked.push_back(score.first);
 
-        std::vector<std::pair<std::uint32_t, double>> ranked(score.begin(), score.end());
-        std::sort(ranked.begin(), ranked.end(),
-            [](const auto& a, const auto& b)
-            {
-                if (a.second != b.second) return a.second > b.second;
-                return a.first < b.first;
-            });
+    std::sort(ranked.begin(), ranked.end(), [&scores](std::uint32_t a, std::uint32_t b) {
+        const double sa = scores.at(a);
+        const double sb = scores.at(b);
+        return sa == sb ? a < b : sa > sb;
+    });
 
-        const std::size_t k = std::min<std::size_t>(K, ranked.size());
-        result.reserve(k);
-        for (std::size_t i = 0; i < k; ++i) result.push_back({ ranked[i].first, ranked[i].second });
+    const auto& tokens = database.tokens();
+
+    std::vector<std::uint32_t> result;
+    for (const auto id : ranked)
+    {
+        if (!prefix.empty() && tokens[id].word.compare(0, prefix.size(), prefix) != 0) continue;
+        if (stopWords.count(tokens[id].word)) continue;
+        result.push_back(id);
+        if (result.size() == settings.topK) break;
+    }
+    if (!result.empty()) return result;
+
+    if (prefix.empty())
+    {
+        for (std::size_t i = 0; i < ranked.size() && i < settings.topK; ++i)
+            result.push_back(ranked[i]);
         return result;
     }
+
+    auto token = std::lower_bound(tokens.begin(), tokens.end(), prefix,
+                                  [](const Token& t, const std::string& p) { return t.word < p; });
+    for (; token != tokens.end() && result.size() < settings.topK; ++token)
+    {
+        if (token->word.compare(0, prefix.size(), prefix) != 0) break;
+        result.push_back(token->id);
+    }
+    return result;
+}
+
+// 便捷重载：不想做停用词过滤时用这个（TUI 早期接通用）
+inline std::vector<std::uint32_t> predict(std::string_view input, const Database& database)
+{
+    return predict(input, database, StopWords{});
 }
