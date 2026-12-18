@@ -1,1 +1,1 @@
-g++ main.cpp -o main.exe
+g++ main.cpp -std=c++23 -Wall -Wextra -Wpedantic -O2 -o main.exe
