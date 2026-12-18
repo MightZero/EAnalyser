@@ -5,6 +5,13 @@
 #include <utility>
 #include <vector>
 
+struct Token
+{
+    uint32_t id,totcnt,fcnt;
+    std::string s;
+    std::vector<uint32_t> pid,pfreq,rid,rfreq;
+};
+
 inline std::vector<std::string> tokenize(std::string_view text) // 将输入原始字符串切分为 Token
 {
     std::vector<std::string> tokens{};

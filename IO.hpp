@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cerrno>
-#include <cstdio>
+#include <iostream>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -20,6 +20,7 @@ public:
         while (file.read(buffer, sizeof(buffer)))contents.append(buffer, sizeof(buffer));
         if (file.bad() || !file.eof()) throw std::filesystem::filesystem_error("read", path, std::make_error_code(std::io_errc::stream));
         contents.append(buffer, static_cast<std::size_t>(file.gcount()));
+        std::cerr<<"READ"<<" "<<path<<" DONE"<<std::endl;
         return contents;
     }
 
@@ -30,6 +31,7 @@ public:
         if (!contents.empty()) file.write(contents.data(), static_cast<std::streamsize>(contents.size()));
         file.close();
         if (!file) throw std::filesystem::filesystem_error("write", path, std::make_error_code(std::io_errc::stream));
+        std::cerr<<"WRITE"<<" "<<path<<" DONE"<<std::endl;
     }
 
     static bool create_if_missing(const std::filesystem::path& path,std::string_view default_contents) // 判断文件是否存在，如果不存在则创建并写入默认内容
